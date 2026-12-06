@@ -24,6 +24,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import termios
@@ -95,11 +96,23 @@ def supports_color():
     return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
 # ─────────────────────────────── data collection ───────────────────────────────
-def run(cmd, timeout=8):
+# Command output (process names from ss and ps, journal lines, sensor and BMC names) is drawn
+# straight onto the terminal, so a hostile string could carry escape sequences that retitle,
+# clear or rewrite the screen. Every external string passes through run(), so it is cleaned
+# there once: C0 and C1 control characters become "?", newlines and tabs are kept for parsing.
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def strip_control_characters(text: str) -> str:
+    return _CONTROL_CHARACTERS.sub("?", text)
+
+
+def run(cmd: list[str], timeout: float = 8) -> str:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
     except Exception:
         return ""
+    return strip_control_characters(out)
 
 # The BMC's KCS interface serialises one ipmitool session at a time; fans + board-env pollers
 # run on separate threads, so concurrent calls collide and return empty. Funnel every ipmitool
@@ -438,17 +451,54 @@ def _fan_name(raw):
 _FAN_PEAK = {}   # highest RPM seen this session, per compact fan name (auto-calibrates the ceiling)
 
 _SDR_CACHE = None
-_SDR_PATH = "/tmp/cockpit-v12.sdr"
-def _sdr_dump():
-    """Cache the static SDR repo so `ipmitool -S` reads skip the slow repo scan (~9 s → ~0.3 s).
-    Fixed path reused across runs (SDR repo is static hardware). Returns the path, or "" on failure."""
+
+
+def sdr_cache_path(base_dir: str | None = None) -> str:
+    """Where the SDR cache lives: a per-user directory created owner-only (0700), never a shared
+    /tmp path another user could pre-create or symlink. The file is parsed by root through sudo."""
+    if base_dir is None:
+        base_dir = os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache")
+    cache_dir = os.path.join(base_dir, "cockpit-v12")
+    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    os.chmod(cache_dir, 0o700)
+    return os.path.join(cache_dir, "sdr.cache")
+
+
+def is_trusted_cache_file(path: str) -> bool:
+    """True only for a non-empty regular file (not a symlink) owned by this user or root and
+    writable by nobody else, so `sudo ipmitool -S` never reads a file someone else planted."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+        return False
+    if info.st_uid not in (os.getuid(), 0):
+        return False
+    return not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+
+def _dump_sdr_cache(path: str) -> None:
+    with _IPMI_LOCK:
+        run(["sudo", "-n", "ipmitool", "sdr", "dump", path], timeout=25)
+
+
+def _sdr_dump() -> str:
+    """Cache the static SDR repo so `ipmitool -S` reads skip the slow repo scan (~9 s to ~0.3 s).
+    Reused across runs (the SDR repo is static hardware). Returns the path, or "" on failure."""
     global _SDR_CACHE
     if _SDR_CACHE is not None:
         return _SDR_CACHE
-    if not (os.path.exists(_SDR_PATH) and os.path.getsize(_SDR_PATH) > 0):
-        with _IPMI_LOCK:
-            run(["sudo", "-n", "ipmitool", "sdr", "dump", _SDR_PATH], timeout=25)
-    _SDR_CACHE = _SDR_PATH if (os.path.exists(_SDR_PATH) and os.path.getsize(_SDR_PATH) > 0) else ""
+    try:
+        path = sdr_cache_path()
+        if not is_trusted_cache_file(path) and os.path.lexists(path):
+            os.unlink(path)
+    except OSError:
+        _SDR_CACHE = ""
+        return _SDR_CACHE
+    if not is_trusted_cache_file(path):
+        _dump_sdr_cache(path)
+    _SDR_CACHE = path if is_trusted_cache_file(path) else ""
     return _SDR_CACHE
 
 def read_bmc_all():
@@ -506,11 +556,10 @@ def read_bmc_all():
             env["psu"]["present"] = present
     except Exception:
         pass
-    if cache and not fans and env["inlet"] is None:    # stale/corrupt cache → overwrite via re-dump
+    if cache and not fans and env["inlet"] is None:    # stale/corrupt cache: re-dump next read
         global _SDR_CACHE
         _SDR_CACHE = None
-        with _IPMI_LOCK:
-            run(["sudo", "-n", "ipmitool", "sdr", "dump", _SDR_PATH], timeout=25)
+        _dump_sdr_cache(cache)
     with _IPMI_LOCK:
         dc = run(["sudo", "-n", "ipmitool", "dcmi", "power", "reading"], timeout=8)
     for k, pat in (("cur", r"Instantaneous power reading:\s*(\d+)"),
