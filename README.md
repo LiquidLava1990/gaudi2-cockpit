@@ -22,7 +22,7 @@ There is no event log of flaps, so the dashboard reads the hardware's own cumula
 
 - **Flaps per card:** the toggle count summed over ports, ignoring tiny benign counts below 1,000.
 - **Active flapping:** growth between two polls (shown with an up arrow), converted to flaps per second. A big jump inside one poll window (over 200,000) raises a warning.
-- **Port 9 watch:** port 9 is tracked on its own, because on Gaudi 2 it shares a MAC macro with external port 8. If port 8 is uncabled, the driver keeps resetting it, which toggles port 9 and stalls the TP=8 all-reduce. Healthy is "8/8 up, 0/s". The fix for that storm is in [gaudi2-common/fabric-flap-fix](https://github.com/LiquidLava1990/gaudi2-common/tree/fabric-flap-fix/fabric-flap-fix).
+- **Port 9 watch:** port 9 is tracked on its own, because on Gaudi 2 it shares a MAC macro with external port 8. If port 8 is uncabled, the driver keeps resetting it, which toggles port 9 and stalls the TP=8 all-reduce. Healthy is "8/8 up, 0/s". The fix for that storm is in [gaudi2-fabric-flap-fix](https://github.com/LiquidLava1990/gaudi2-fabric-flap-fix).
 
 The per-card counters take about 20 seconds to read across 8 cards, so the flap column shows "..." for up to 90 seconds after start.
 
