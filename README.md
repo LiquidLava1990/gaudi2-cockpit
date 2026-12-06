@@ -61,3 +61,14 @@ Edit these in `cockpit-v12` for your box:
 ## Safety
 
 Read-only. It only runs `hl-smi` queries, reads `/proc` and `/sys`, and runs `sensors`, `ipmitool sdr` and `nvme smart-log`. It puts no load on the cards and changes no settings, so it is safe to leave open beside a live serve.
+
+- All command output is cleaned of terminal control characters before it is drawn, so a process name or log line cannot inject escape sequences.
+- The BMC sensor cache lives in a private per-user folder (`$XDG_RUNTIME_DIR/cockpit-v12`, or `~/.cache/cockpit-v12`, mode 0700). It is only handed to `sudo ipmitool` when it is a regular file owned by you or root that nobody else can write.
+
+## Tests
+
+On the server (Linux, Python 3.10+):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
