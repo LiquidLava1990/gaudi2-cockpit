@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#04150c"/>
+      <stop offset="1" stop-color="#00060a"/>
+    </linearGradient>
+    <radialGradient id="glowrad" cx="0.5" cy="0.45" r="0.55">
+      <stop offset="0" stop-color="#00ff66" stop-opacity="0.30"/>
+      <stop offset="0.6" stop-color="#00ff66" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#00ff66" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="dial" x1="0.12" y1="0.5" x2="0.88" y2="0.5">
+      <stop offset="0"   stop-color="#00ff7a"/>
+      <stop offset="0.55" stop-color="#aaff3c"/>
+      <stop offset="0.78" stop-color="#ffd23a"/>
+      <stop offset="1"   stop-color="#ff3b3b"/>
+    </linearGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="3.2" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- panel -->
+  <rect x="6" y="6" width="244" height="244" rx="54" fill="url(#bg)" stroke="#00ff41" stroke-opacity="0.45" stroke-width="2.5"/>
+  <circle cx="128" cy="120" r="92" fill="url(#glowrad)"/>
+
+  <!-- matrix accents -->
+  <text x="40" y="48" font-family="monospace" font-size="15" fill="#00ff41" fill-opacity="0.22">10</text>
+  <text x="206" y="48" font-family="monospace" font-size="15" fill="#00ff41" fill-opacity="0.22">01</text>
+  <text x="34" y="224" font-family="monospace" font-size="15" fill="#00ff41" fill-opacity="0.18">01</text>
+  <text x="210" y="224" font-family="monospace" font-size="15" fill="#00ff41" fill-opacity="0.18">10</text>
+
+  <!-- tick scale -->
+  <path d="M58.7 189.3 A98 98 0 1 1 197.3 189.3" fill="none" stroke="#00ff66"
+        stroke-opacity="0.55" stroke-width="9" stroke-dasharray="3 21"/>
+
+  <!-- gauge track + colored dial -->
+  <path d="M71.4 176.6 A80 80 0 1 1 184.6 176.6" fill="none" stroke="#0a2a18" stroke-width="17" stroke-linecap="round"/>
+  <path d="M71.4 176.6 A80 80 0 1 1 184.6 176.6" fill="none" stroke="url(#dial)" stroke-width="12"
+        stroke-linecap="round" filter="url(#glow)"/>
+
+  <!-- needle pointing into the redline -->
+  <polygon points="176.2,66.5 131.6,121.9 116.0,133.4 124.4,113.9" fill="#d6ffe6" filter="url(#glow)"/>
+  <circle cx="128" cy="120" r="11" fill="#03190e" stroke="#00ff66" stroke-width="3.5" filter="url(#glow)"/>
+  <circle cx="128" cy="120" r="3.5" fill="#00ff7a"/>
+
+  <!-- wordmark -->
+  <text x="128" y="206" text-anchor="middle" font-family="monospace" font-weight="bold"
+        font-size="34" fill="#00ff66" filter="url(#glow)" letter-spacing="2">V12</text>
+</svg>

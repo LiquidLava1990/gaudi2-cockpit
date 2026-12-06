@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=CockPit V12
+GenericName=Gaudi 2 Server Dashboard
+Comment=Live Gaudi 2 temps, power, fabric flaps, fans and node power
+Exec=INSTALL_DIR/cockpit-launch
+Icon=INSTALL_DIR/cockpit-v12.svg
+Terminal=false
+Categories=System;Monitor;
+Keywords=temperature;fans;gaudi;fabric;flap;sensors;dashboard;power;
+StartupNotify=true

@@ -1,0 +1,1488 @@
+#!/usr/bin/env python3
+"""
+CockPit V12 - live Matrix-style telemetry dashboard for the 8x Gaudi 2 server.
+
+Redraws every second; the slow sensors are polled continuously in background threads,
+so the clock ticks and data stays live without a slow read ever freezing the screen.
+Designed to fit ONE page at half-monitor width. Renders:
+  - 8x Gaudi (HL-2080) accelerators: temp/power/util/HBM-fill + hottest-HBM + THROTTLE/ECC
+  - Fabric: scale-up + scaleout-NIC link state, per-port FLAP counter, SerDes/UBB temps  [hl-smi -n]
+  - CPUs (both sockets): temp + live clock + %busy ; PCH                  [sensors, sysfs]
+  - Host: load, uptime, reboot reason, vLLM serve status                  [/proc, ss]
+  - System RAM + swap ; NVMe temp/capacity/wear/IO                        [sensors, nvme, /proc]
+  - Board thermals (inlet/VRM/DIMM) ; all fans (RPM) ; node power + per-PSU + peak/avg  [ipmitool]
+
+Usage:
+  cockpit-v12 [--interval 2] [--once] [--no-color]
+Stdlib only. Fans/PSU/board temps/SMART need passwordless sudo (already configured here).
+"""
+
+import argparse
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+from datetime import datetime
+
+# ─────────────────────────────── theme (Matrix green) ──────────────────────────
+USE_COLOR = True
+
+def C(r, g, b):
+    return f"\033[38;2;{r};{g};{b}m" if USE_COLOR else ""
+
+RESET   = "\033[0m" if USE_COLOR else ""
+BOLD    = "\033[1m" if USE_COLOR else ""
+GREEN   = lambda: C(70, 255, 100)    # good / normal
+MID     = lambda: C(230, 236, 230)   # labels & util - near white (high contrast)
+DIM     = lambda: C(225, 232, 225)   # muted text - now WHITE for readability (was a dim 96,104,100)
+TRACK   = lambda: C(96, 104, 100)    # gauge empty-track ONLY (kept subdued so the colored fill stays distinct)
+FRAME   = lambda: C(130, 215, 160)   # separators & section rules
+WARN    = lambda: C(255, 198, 40)    # amber
+CRIT    = lambda: C(255, 85, 85)     # red
+CYAN    = lambda: C(85, 215, 255)    # power (bright cyan)
+MEM     = lambda: C(190, 150, 255)   # HBM memory (violet - steady, not a threshold alarm)
+WHITEG  = lambda: C(245, 245, 245)
+
+FILL = "█"
+EMPT = "░"  # empty cells drawn in gray (DIM) - fill level stays readable with or without color
+_BLOCKS = " ▏▎▍▌▋▊▉█"      # 0..8 eighths - sub-cell gauge resolution (smooth leading edge)
+
+# ─────────────────────────────── calibration ───────────────────────────────────
+# One place for "when the colors change" and gauge ceilings. Anchored to this box
+# (Supermicro SYS-820GH-TNR2, 8× Gaudi 2 HL-2080, 2× Xeon 8360Y, 6×3000 W Titanium PSU):
+#   • Gaudi AIP:  hl-smi -q → 550 W (54V) + 50 W (12V) = 600 W TDP; no public throttle temp,
+#       hl-smi exposes a ThermalSlowdown flag (we surface it directly). 80/92 is conservative.
+#   • Gaudi HBM:  six stacks/card via hl-smi -q; HBM2e self-throttles ~95 °C → 85/92 band.
+#   • CPU:        Tjmax read live from coretemp (high=96 / crit=106 here).
+#   • NVMe:       high/crit read live per-drive from `sensors`; wear via `nvme smart-log`.
+#   • Node power: peak ≈ 8×600 + 2×250 + DRAM/NVMe ≈ 5.9 kW (DCMI observed 5.01 kW).
+#   • Fans:       BMC exposes no upper RPM threshold → heavy-duty class floor, auto-raised
+#       to any higher RPM seen this session (_fmax / _FAN_PEAK).
+#   • Fabric:     internal (scale-up) port DOWN == real fault; external 8/22/23 down at idle
+#       is benign (uncabled NIC). Flaps = link-state toggles we observe per session.
+GAUDI_TEMP_WARN, GAUDI_TEMP_CRIT, GAUDI_TEMP_MAX = 80, 92, 100
+GAUDI_PWR_MAX = 600
+GAUDI_HBM_WARN, GAUDI_HBM_CRIT = 0.95, 0.98          # HBM FILL fraction - OOM guard (serving sits high)
+GAUDI_HBM_TEMP_WARN, GAUDI_HBM_TEMP_CRIT, GAUDI_HBM_TEMP_MAX = 85, 92, 100   # hottest HBM stack
+CPU_TEMP_FALLBACK = (90, 100)                        # only if coretemp omits high/crit
+PCH_TEMP_WARN, PCH_TEMP_CRIT, PCH_TEMP_MAX = 85, 100, 105
+NVME_TEMP_FALLBACK = (75, 85)                        # only if a drive omits high/crit
+NODE_PWR_WARN, NODE_PWR_CRIT, NODE_PWR_MAX = 4500, 5800, 6500
+_FAN_FLOOR = {"PSU": 16000, "CPU": 8000, "FAN": 15000}
+FABRIC_SERDES_WARN, FABRIC_SERDES_CRIT = 70, 85      # SerDes retimer; idles ~39
+FABRIC_UBB_WARN, FABRIC_UBB_CRIT = 45, 55            # baseboard inlet air; idles ~30
+FAB_ACTIVE_WARN = 200000     # HW toggle+local growth in one ~90s stats poll above this = a real spike
+                             # (lane-9 toggles are baseline on every card of this UBB - only a delta counts)
+LOAD_WARN, LOAD_CRIT = 0.85, 1.10                    # fraction of thread count (144)
+VRM_TEMP_WARN, VRM_TEMP_CRIT = 90, 100               # VR MOSFET Tj ~125 °C; warn well under
+DIMM_TEMP_WARN, DIMM_TEMP_CRIT = 80, 90              # DDR4 RDIMM refresh-doubling knee ~85 °C
+INLET_TEMP_WARN, INLET_TEMP_CRIT, INLET_TEMP_MAX = 32, 40, 45   # ASHRAE A2 intake air
+NVME_WEAR_WARN, NVME_WEAR_CRIT = 80, 90              # % endurance used
+NVME_MEDIA_ERR_WARN = 1                              # ≥1 media/integrity error → red flag
+NVME_IO_MAX = 6000.0                                 # MB/s gauge full-scale (Gen4 x4 ≈ 7 GB/s)
+
+def supports_color():
+    if os.environ.get("FORCE_COLOR"):
+        return True
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+# ─────────────────────────────── data collection ───────────────────────────────
+def run(cmd, timeout=8):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+# The BMC's KCS interface serialises one ipmitool session at a time; fans + board-env pollers
+# run on separate threads, so concurrent calls collide and return empty. Funnel every ipmitool
+# call through one lock (+ a retry on a transient empty) so no BMC read is silently lost.
+_IPMI_LOCK = threading.Lock()
+
+def _ipmitool(args, timeout=8, retries=1):
+    out = ""
+    for _ in range(retries + 1):
+        with _IPMI_LOCK:
+            out = run(["sudo", "-n", "ipmitool"] + args, timeout=timeout)
+        if out.strip():
+            break
+    return out
+
+def read_gaudi():
+    # module_id == physical OAM slot (differs from the hl-smi index).
+    out = run(["hl-smi", "-Q",
+               "index,module_id,temperature.aip,power.draw,utilization.aip,memory.used,memory.total",
+               "-f", "csv,noheader,nounits"])   # memory in MiB (nounits strips the suffix)
+    cards = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 5 and parts[0].isdigit():
+            def num(x):
+                try: return float(x)
+                except ValueError: return None
+            cards.append({"idx": int(parts[0]),
+                          "oam": int(parts[1]) if parts[1].isdigit() else None,
+                          "temp": num(parts[2]),
+                          "power": num(parts[3]), "util": num(parts[4]),
+                          "mem_used": num(parts[5]) if len(parts) > 5 else None,
+                          "mem_total": num(parts[6]) if len(parts) > 6 else None})
+    # display in physical OAM order (OAM0..OAM7), unknowns last
+    cards.sort(key=lambda c: (c["oam"] is None, c["oam"] if c["oam"] is not None else 0))
+    return cards
+
+# ── per-card Gaudi detail (SLOW: hl-smi -q ~0.9s): throttle / hottest-HBM / ECC ──
+_AIP_HDR  = re.compile(r"^\[(\d+)\]\s+AIP\b")
+_HBM_TEMP = re.compile(r"HBM\s+\d+\s+Temp\s*:\s*(-?\d+)\s*C", re.I)
+_INT      = re.compile(r"-?\d+")
+_THROTTLE_LABELS = (("hw", "HW Slowdown"), ("thermal", "Thermal Slowdown"), ("power", "Power Slowdown"))
+
+def _throttle_active(s):
+    if s is None:
+        return None
+    low = s.lower()
+    return ("active" in low) and ("not active" not in low)
+
+def read_gaudi_detail():
+    """Deep per-card Gaudi telemetry keyed by hl-smi index. Returns {} on any failure.
+    "HW Slowdown" carries its value inline; "Thermal/Power Slowdown" wrap onto the next line."""
+    detail = {}
+    out = run(["hl-smi", "-q"], timeout=12)
+    try:
+        cur, pend = None, None
+        for raw in out.splitlines():
+            s = raw.strip()
+            m = _AIP_HDR.match(s)
+            if m:
+                cur = int(m.group(1))
+                detail[cur] = {"throttle": {}, "any_throttle": False, "hbm_max": None,
+                               "ecc_sb": None, "ecc_db": None, "rows_pending": None}
+                pend = None
+                continue
+            if cur is None:
+                continue
+            d = detail[cur]
+            for key, label in _THROTTLE_LABELS:
+                if s.startswith(label):
+                    rest = s[len(label):].strip()
+                    if rest.startswith(":"):
+                        d["throttle"][key] = _throttle_active(rest[1:]); pend = None
+                    else:
+                        pend = key
+                    break
+            else:
+                if pend and s.startswith(":"):
+                    d["throttle"][pend] = _throttle_active(s[1:]); pend = None
+            hm = _HBM_TEMP.search(s)
+            if hm:
+                t = int(hm.group(1))
+                d["hbm_max"] = t if d["hbm_max"] is None else max(d["hbm_max"], t)
+            if s.startswith("Single Bit ECC") and ":" in s:
+                mm = _INT.search(s.split(":", 1)[1]); d["ecc_sb"] = int(mm.group(0)) if mm else None
+            elif s.startswith("Double Bit ECC") and ":" in s:
+                mm = _INT.search(s.split(":", 1)[1]); d["ecc_db"] = int(mm.group(0)) if mm else None
+            elif s.startswith("Pending") and ":" in s:
+                d["rows_pending"] = s.split(":", 1)[1].strip().lower().startswith("y")
+        for d in detail.values():
+            d["any_throttle"] = any(v is True for v in d["throttle"].values())
+    except Exception:
+        detail = {}
+    return detail
+
+# ── fabric: scale-up (internal) + scaleout-NIC link health + HW flap counters ──
+# The instantaneous `hl-smi -n link` sweep is NOISY for the lane-9 internal ports (state flips
+# UP/DOWN between calls, even on a targeted -P re-query), so we do NOT alert on it. The reliable
+# signal is the hardware's own cumulative `pcs_link_toggles` / `pcs_local_faults` from `-n stats`:
+# that toggle count IS the flap counter, and its growth between polls (▲) = actively flapping now.
+_FABRIC_BUS = {}            # card_index -> bus_id; enumerated once (hl-smi -n needs a real PCI addr)
+_FABRIC_SUMMARY = {}        # card_index -> {toggles, local, delta, bad:[(port,toggles,local)]}
+_FABRIC_PREV_TOTAL = {}     # card_index -> last (toggles+local) total, for the ▲ active-delta
+_FABRIC_PREV_TIME = {}      # card_index -> monotonic time of that sample, to derive a flaps/sec rate
+_FABRIC_P9_PREV = {}        # card_index -> (port-9 toggles+local total, time) - the P9-specific flap rate
+_FAB_LINK_RE = re.compile(r"^\s*port\s+(\d+)\s*:\s*(UP|DOWN)\s*$", re.I)
+_FAB_STAT_PORT_RE = re.compile(r"^\s*port\s+(\d+)\s*:\s*$", re.I)
+_FAB_STAT_KV_RE = re.compile(r"^\s+(.+?):\s*(-?\d+)\s*$")
+FAB_FLAP_FLOOR = 1000       # ignore tiny benign toggle counts below this
+
+def _fabric_enum():
+    if _FABRIC_BUS:
+        return _FABRIC_BUS
+    out = run(["hl-smi", "-Q", "index,bus_id", "-f", "csv,noheader"])
+    for line in out.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) >= 2 and p[0].isdigit() and re.match(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:", p[1]):
+            _FABRIC_BUS[int(p[0])] = p[1]
+    return _FABRIC_BUS
+
+def read_fabric_stats():
+    """SLOW (~21 s/8 cards): cumulative HW toggle/local-fault counters per port → _FABRIC_SUMMARY,
+    with a per-card growth delta vs the previous sweep. The authoritative fabric-fault signal."""
+    buses = _fabric_enum()
+    for idx in sorted(buses):
+        out = run(["hl-smi", "-n", "stats", "-i", buses[idx]], timeout=20)
+        if not out.strip():
+            continue
+        ports, cur = {}, None
+        for line in out.splitlines():
+            m = _FAB_STAT_PORT_RE.match(line)
+            if m:
+                cur = int(m.group(1)); ports[cur] = {}; continue
+            if cur is None:
+                continue
+            m = _FAB_STAT_KV_RE.match(line)
+            if m and m.group(1).strip() in ("pcs_link_toggles", "pcs_local_faults"):
+                try:
+                    ports[cur][m.group(1).strip()] = int(m.group(2))
+                except ValueError:
+                    pass
+        if not ports:
+            continue
+        tog = sum(p.get("pcs_link_toggles", 0) for p in ports.values())
+        loc = sum(p.get("pcs_local_faults", 0) for p in ports.values())
+        bad = sorted(((pt, v.get("pcs_link_toggles", 0), v.get("pcs_local_faults", 0))
+                      for pt, v in ports.items() if v.get("pcs_link_toggles", 0) > FAB_FLAP_FLOOR),
+                     key=lambda x: -(x[1] + x[2]))[:3]
+        now = time.monotonic()
+        prev, prev_t = _FABRIC_PREV_TOTAL.get(idx), _FABRIC_PREV_TIME.get(idx)
+        delta = (tog + loc - prev) if prev is not None else 0
+        rate = (delta / (now - prev_t)) if (prev_t and now - prev_t > 0) else 0.0
+        _FABRIC_PREV_TOTAL[idx], _FABRIC_PREV_TIME[idx] = tog + loc, now
+        # ── port 9 watch: the harmful macro-4 flapper (uncabled port-8 macro-mate). Tracked on its
+        #    own so the externals-mask fix is visible - should read UP + 0/s once applied. ──
+        p9 = ports.get(9)
+        if p9 is not None:
+            p9_tog = p9.get("pcs_link_toggles", 0)
+            p9_tot = p9_tog + p9.get("pcs_local_faults", 0)
+            pp, pp_t = _FABRIC_P9_PREV.get(idx, (None, None))
+            p9_rate = ((p9_tot - pp) / (now - pp_t)) if (pp is not None and pp_t and now - pp_t > 0) else 0.0
+            _FABRIC_P9_PREV[idx] = (p9_tot, now)
+        else:
+            p9_tog, p9_rate = None, 0.0
+        _FABRIC_SUMMARY[idx] = {"toggles": tog, "local": loc, "delta": delta,
+                                "rate": rate, "bad": bad, "p9_tog": p9_tog, "p9_rate": p9_rate}
+    return True
+
+def read_fabric():
+    """FAST-ish (~2 s/8 cards): per-card ports-up advisory (from the noisy sweep - informational
+    only) folded with the authoritative _FABRIC_SUMMARY HW fault counters. Never raises."""
+    buses = _fabric_enum()
+    if not buses:
+        return {"ok": False, "cards": []}
+    cards = []
+    for idx in sorted(buses):
+        link_out = run(["hl-smi", "-n", "link", "-i", buses[idx]], timeout=6)
+        link = {}
+        for line in link_out.splitlines():
+            m = _FAB_LINK_RE.match(line)
+            if m:
+                link[int(m.group(1))] = (m.group(2).upper() == "UP")
+        s = _FABRIC_SUMMARY.get(idx, {})
+        cards.append({"idx": idx,
+                      "ports_up": sum(1 for v in link.values() if v) if link else None,
+                      "ports_total": len(link) if link else None,
+                      "toggles": s.get("toggles"), "local": s.get("local"),
+                      "delta": s.get("delta", 0), "rate": s.get("rate", 0.0), "bad": s.get("bad", []),
+                      "p9_up": link.get(9), "p9_tog": s.get("p9_tog"), "p9_rate": s.get("p9_rate", 0.0)})
+    return {"ok": True, "cards": cards}
+
+def _feat_input(featdict):
+    for k, v in featdict.items():
+        if k.endswith("_input"):
+            return v
+    return None
+
+# Friendly NVMe names by mount-point role, so a label follows the drive's job, not its slot.
+_NVME_ROLES = [("/mnt/fastmodels", "Fast Models", 1),
+               ("/mnt/data1",      "Data 1",      2),
+               ("/mnt/data2",      "Data 2",      3),
+               ("/",               "System",      0)]
+
+def _blk_to_nvme_suffix(syspath):
+    # walk a /sys block device path to its NVMe PCI suffix, descending through any
+    # device-mapper layers (LVM/LUKS/mdraid expose physical disks via .../slaves/)
+    seen, stack = set(), [syspath]
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        m = re.search(r"/[0-9a-f]{4}:([0-9a-f]{2}):([0-9a-f]{2})\.([0-9a-f])/nvme/", p)
+        if m:
+            return m.group(1) + format((int(m.group(2), 16) << 3) | int(m.group(3)), "02x")
+        try:
+            for s in os.listdir(os.path.join(p, "slaves")):
+                stack.append(os.path.realpath(os.path.join(p, "slaves", s)))
+        except OSError:
+            pass
+    return None
+
+def _nvme_labels():
+    out = {}
+    for target, name, order in _NVME_ROLES:
+        try:
+            st = os.stat(target)
+            blk = os.path.realpath(f"/sys/dev/block/{os.major(st.st_dev)}:{os.minor(st.st_dev)}")
+        except OSError:
+            continue
+        suffix = _blk_to_nvme_suffix(blk)
+        if suffix:
+            out.setdefault(suffix, (name, order, target))
+    return out
+
+_NVME_LABELS = _nvme_labels()
+
+_NVME_DEV_MAP = None
+def _nvme_dev_map():
+    """Resolve each mount role to its backing /dev/nvmeN controller, keyed by role label.
+    Mounts are static, so cache the first non-empty result (this runs every tick via disk I/O)."""
+    global _NVME_DEV_MAP
+    if _NVME_DEV_MAP:
+        return _NVME_DEV_MAP
+    out = {}
+    for target, name, _order in _NVME_ROLES:
+        try:
+            st = os.stat(target)
+            blk = os.path.realpath(f"/sys/dev/block/{os.major(st.st_dev)}:{os.minor(st.st_dev)}")
+        except OSError:
+            continue
+        ctrl, seen, stack = None, set(), [blk]
+        while stack and ctrl is None:
+            p = stack.pop()
+            if p in seen:
+                continue
+            seen.add(p)
+            m = re.search(r"/nvme/(nvme\d+)/", p + "/")
+            if m:
+                ctrl = m.group(1); break
+            try:
+                for s in os.listdir(os.path.join(p, "slaves")):
+                    stack.append(os.path.realpath(os.path.join(p, "slaves", s)))
+            except OSError:
+                pass
+        if ctrl:
+            out.setdefault(name, {"dev": f"/dev/{ctrl}"})
+    if out:
+        _NVME_DEV_MAP = out
+    return out
+
+def read_sensors():
+    raw = run(["sensors", "-j"])
+    cpu, nvme, pch, node_w = [], [], None, None
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        data = {}
+    for chip, feats in data.items():
+        if not isinstance(feats, dict):
+            continue
+        if chip.startswith("coretemp"):
+            for fname, fd in feats.items():
+                if isinstance(fd, dict) and fname.lower().startswith("package id"):
+                    t = _feat_input(fd)
+                    if t is not None:
+                        hi = next((v for k, v in fd.items() if k.endswith("_max")), None)
+                        cr = next((v for k, v in fd.items() if k.endswith("_crit")), None)
+                        cpu.append({"name": f"CPU{fname.split()[-1]}", "temp": t,
+                                    "warn": hi, "crit": cr})
+        elif chip.startswith("nvme"):
+            for fname, fd in feats.items():
+                if isinstance(fd, dict) and fname.lower() == "composite":
+                    t = _feat_input(fd)
+                    if t is not None:
+                        suffix = chip.replace("nvme-pci-", "")
+                        label, order, mount = _NVME_LABELS.get(suffix, (f"nvme:{suffix}", 9, None))
+                        hi = next((v for k, v in fd.items() if k.endswith("_max")), None)
+                        cr = next((v for k, v in fd.items() if k.endswith("_crit")), None)
+                        nvme.append({"name": label, "order": order, "temp": t, "mount": mount,
+                                     "warn": hi, "crit": cr})
+        elif chip.startswith("pch"):
+            for fname, fd in feats.items():
+                if isinstance(fd, dict):
+                    t = _feat_input(fd)
+                    if t is not None:
+                        pch = t
+                        break
+        elif "power_meter" in chip:
+            for fname, fd in feats.items():
+                if isinstance(fd, dict):
+                    for k, v in fd.items():
+                        if "power" in k and (k.endswith("_average") or k.endswith("_input")):
+                            node_w = v
+    for d in nvme:
+        try:
+            st = os.statvfs(d["mount"]) if d.get("mount") else None
+            d["total"] = st.f_blocks * st.f_frsize if st else None
+            d["used"] = (st.f_blocks - st.f_bfree) * st.f_frsize if st else None
+        except OSError:
+            d["total"] = d["used"] = None
+    cpu.sort(key=lambda x: x["name"])
+    nvme.sort(key=lambda x: x.get("order", 9))
+    return cpu, nvme, pch, node_w
+
+def _fan_name(raw):
+    n = raw.strip()
+    m = re.match(r"(?:PSU|Dummy)\s*FAN\s*(\d+)", n, re.I)
+    if m: return f"PSU{m.group(1)}"
+    m = re.match(r"CPU\s*(\d+)\s*FAN", n, re.I)
+    if m: return f"CPU{m.group(1)}"
+    m = re.match(r"FAN\s*(\d+)", n, re.I)
+    if m: return f"FAN{m.group(1)}"
+    return n[:6]
+
+_FAN_PEAK = {}   # highest RPM seen this session, per compact fan name (auto-calibrates the ceiling)
+
+_SDR_CACHE = None
+_SDR_PATH = "/tmp/cockpit-v12.sdr"
+def _sdr_dump():
+    """Cache the static SDR repo so `ipmitool -S` reads skip the slow repo scan (~9 s → ~0.3 s).
+    Fixed path reused across runs (SDR repo is static hardware). Returns the path, or "" on failure."""
+    global _SDR_CACHE
+    if _SDR_CACHE is not None:
+        return _SDR_CACHE
+    if not (os.path.exists(_SDR_PATH) and os.path.getsize(_SDR_PATH) > 0):
+        with _IPMI_LOCK:
+            run(["sudo", "-n", "ipmitool", "sdr", "dump", _SDR_PATH], timeout=25)
+    _SDR_CACHE = _SDR_PATH if (os.path.exists(_SDR_PATH) and os.path.getsize(_SDR_PATH) > 0) else ""
+    return _SDR_CACHE
+
+def read_bmc_all():
+    """ONE cached SDR read (fans + all board temps + PSU status) + one dcmi call ≈ 0.5 s.
+    The 3-column `ipmitool sdr` form: 'NAME | value+unit | status'. Never raises."""
+    cache = _sdr_dump()
+    base = ["sudo", "-n", "ipmitool"] + (["-S", cache] if cache else [])
+    with _IPMI_LOCK:
+        text = run(base + ["sdr"], timeout=15)
+    fans = []
+    env = {"dcmi": {"cur": None, "min": None, "max": None, "avg": None},
+           "psu": {"present": None, "ok": 0, "bad": []},
+           "inlet": None, "system": None, "vrm_max": None, "dimm_max": None,
+           "serdes": {}, "ubb_in": {}}
+    present = 0
+    try:
+        for cols in _ipmi_rows(text):
+            name = cols[0]
+            val = cols[1] if len(cols) > 1 else ""
+            status = cols[2].lower() if len(cols) > 2 else ""
+            mr = re.search(r"(\d+)\s*RPM", val, re.I)
+            if mr:
+                rpm = int(mr.group(1)); cname = _fan_name(name)
+                if rpm > _FAN_PEAK.get(cname, 0):
+                    _FAN_PEAK[cname] = rpm
+                fans.append({"name": cname, "rpm": rpm, "ok": (status == "ok") and rpm > 0})
+                continue
+            mp = re.match(r"(PS\d+)\s+Status", name, re.I)
+            if mp:
+                present += 1
+                if status == "ok" and "fail" not in val.lower() and "absent" not in val.lower():
+                    env["psu"]["ok"] += 1
+                else:
+                    env["psu"]["bad"].append(mp.group(1))
+                continue
+            mt = re.search(r"(-?\d+)\s*degrees?\s*C", val, re.I)
+            if mt:
+                t = int(mt.group(1)); up = name.upper()
+                if up.startswith("INLET"):
+                    env["inlet"] = t
+                elif up.startswith("SYSTEM"):
+                    env["system"] = t
+                elif "VRM" in up:
+                    env["vrm_max"] = t if env["vrm_max"] is None else max(env["vrm_max"], t)
+                elif "DIMM" in up and "PMEM" not in up:
+                    env["dimm_max"] = t if env["dimm_max"] is None else max(env["dimm_max"], t)
+                else:
+                    mm = re.match(r"SerDes\s*RT(\d+)", name, re.I)
+                    if mm:
+                        env["serdes"][int(mm.group(1))] = t; continue
+                    mm = re.match(r"UBB\s*Inlet(\d+)", name, re.I)
+                    if mm:
+                        env["ubb_in"][int(mm.group(1))] = t
+        if present:
+            env["psu"]["present"] = present
+    except Exception:
+        pass
+    if cache and not fans and env["inlet"] is None:    # stale/corrupt cache → overwrite via re-dump
+        global _SDR_CACHE
+        _SDR_CACHE = None
+        with _IPMI_LOCK:
+            run(["sudo", "-n", "ipmitool", "sdr", "dump", _SDR_PATH], timeout=25)
+    with _IPMI_LOCK:
+        dc = run(["sudo", "-n", "ipmitool", "dcmi", "power", "reading"], timeout=8)
+    for k, pat in (("cur", r"Instantaneous power reading:\s*(\d+)"),
+                   ("min", r"Minimum during sampling period:\s*(\d+)"),
+                   ("max", r"Maximum during sampling period:\s*(\d+)"),
+                   ("avg", r"Average power reading over sample period:\s*(\d+)")):
+        mm = re.search(pat, dc)
+        if mm:
+            env["dcmi"][k] = int(mm.group(1))
+    return {"fans": fans, "env": env}
+
+def _ipmi_rows(text):
+    for line in text.splitlines():
+        cols = [c.strip() for c in line.split("|")]
+        if len(cols) >= 3:
+            yield cols
+
+def read_bmc_env():
+    """SLOW combined BMC collector (one Temperature sdr + PSU sdr + dcmi ≈ 1.6 s). Never raises.
+    Board thermals + per-PSU health + aggregate power + fabric SerDes/UBB temps."""
+    out = {"dcmi": {"cur": None, "min": None, "max": None, "avg": None},
+           "psu": {"present": None, "ok": None, "bad": []},
+           "inlet": None, "system": None, "vrm_max": None, "dimm_max": None,
+           "serdes": {}, "ubb_in": {}}
+    try:
+        dc = _ipmitool(["dcmi", "power", "reading"])
+        for k, pat in (("cur", r"Instantaneous power reading:\s*(\d+)"),
+                       ("min", r"Minimum during sampling period:\s*(\d+)"),
+                       ("max", r"Maximum during sampling period:\s*(\d+)"),
+                       ("avg", r"Average power reading over sample period:\s*(\d+)")):
+            m = re.search(pat, dc)
+            if m:
+                out["dcmi"][k] = int(m.group(1))
+    except Exception:
+        pass
+    try:
+        ps = _ipmitool(["sdr", "type", "Power Supply"])
+        present, okc, bad = 0, 0, []
+        for cols in _ipmi_rows(ps):
+            m = re.match(r"(PS\d+)\s+Status", cols[0], re.I)
+            if not m:
+                continue
+            present += 1
+            status = cols[2].lower()
+            reading = cols[4].lower() if len(cols) >= 5 else ""
+            if status == "ok" and "fail" not in reading and "absent" not in reading:
+                okc += 1
+            else:
+                bad.append(m.group(1))
+        if present:
+            out["psu"] = {"present": present, "ok": okc, "bad": bad}
+    except Exception:
+        pass
+    try:
+        tp = _ipmitool(["sdr", "type", "Temperature"], retries=1)
+        vrm_max = dimm_max = None
+        for cols in _ipmi_rows(tp):
+            name = cols[0]
+            reading = next((c for c in cols if re.search(r"degrees?\s*C", c, re.I)), cols[-1])
+            mt = re.search(r"(-?\d+)\s*degrees?\s*C", reading, re.I)
+            if not mt:
+                continue
+            t = int(mt.group(1)); up = name.upper()
+            if up.startswith("INLET"):
+                out["inlet"] = t
+            elif up.startswith("SYSTEM"):
+                out["system"] = t
+            elif "VRM" in up:
+                vrm_max = t if vrm_max is None else max(vrm_max, t)
+            elif "DIMM" in up and "PMEM" not in up:
+                dimm_max = t if dimm_max is None else max(dimm_max, t)
+            else:
+                mm = re.match(r"SerDes\s*RT(\d+)", name, re.I)
+                if mm:
+                    out["serdes"][int(mm.group(1))] = t; continue
+                mm = re.match(r"UBB\s*Inlet(\d+)", name, re.I)
+                if mm:
+                    out["ubb_in"][int(mm.group(1))] = t
+        out["vrm_max"], out["dimm_max"] = vrm_max, dimm_max
+    except Exception:
+        pass
+    return out
+
+def read_cpufreq():
+    base = "/sys/devices/system/cpu"
+    socks = {}
+    try:
+        names = [n for n in os.listdir(base) if re.fullmatch(r"cpu\d+", n)]
+    except OSError:
+        return {}
+    for n in names:
+        cf = f"{base}/{n}/cpufreq"
+        try:
+            with open(f"{cf}/scaling_cur_freq") as fh:
+                cur = int(fh.read())
+            with open(f"{cf}/scaling_max_freq") as fh:
+                mx = int(fh.read())
+            with open(f"{base}/{n}/topology/physical_package_id") as fh:
+                pkg = int(fh.read())
+        except (OSError, ValueError):
+            continue
+        socks.setdefault(pkg, []).append((cur, mx))
+    out = {}
+    for pkg, vals in socks.items():
+        curs = [c for c, _ in vals]
+        out[pkg] = {"cur": sum(curs) / len(curs) / 1e6,
+                    "top": max(curs) / 1e6,
+                    "max": max(m for _, m in vals) / 1e6}
+    return out
+
+# ── host: per-socket CPU %busy (delta) + load/uptime/reboot-reason ──
+_CPU_PREV = {}
+_HOST_NCPU = os.cpu_count() or 1
+
+def _stat_busy(prev, cur):
+    if prev is None or cur is None:
+        return None
+    d = [c - p for c, p in zip(cur, prev)]
+    total = sum(d)
+    if total <= 0:
+        return None
+    idle = d[3] + (d[4] if len(d) > 4 else 0)
+    return 100.0 * (total - idle) / total
+
+def read_cpu_util():
+    """Per-socket + overall CPU %busy from /proc/stat, delta vs previous tick. First call seeds."""
+    overall, socks = None, {}
+    try:
+        with open("/proc/stat") as fh:
+            for line in fh:
+                if line.startswith("cpu "):
+                    overall = [int(x) for x in line.split()[1:]]
+                elif line.startswith("cpu") and line[3:4].isdigit():
+                    parts = line.split()
+                    n = parts[0][3:]
+                    try:
+                        with open(f"/sys/devices/system/cpu/cpu{n}/topology/physical_package_id") as ph:
+                            pkg = int(ph.read())
+                    except (OSError, ValueError):
+                        continue
+                    vals = [int(x) for x in parts[1:]]
+                    acc = socks.setdefault(pkg, [0] * len(vals))
+                    for i, v in enumerate(vals):
+                        acc[i] += v
+    except (OSError, ValueError):
+        return {"overall": None, "sockets": {}, "primed": False}
+    prev_all = _CPU_PREV.get("all")
+    out = {"overall": _stat_busy(prev_all, overall),
+           "sockets": {pkg: _stat_busy(_CPU_PREV.get(pkg), cur) for pkg, cur in socks.items()},
+           "primed": prev_all is not None}
+    _CPU_PREV["all"] = overall
+    for pkg, cur in socks.items():
+        _CPU_PREV[pkg] = cur
+    return out
+
+def read_host_info():
+    """Load average, uptime, best-effort reboot reason. OCCASIONAL (shells out). Never raises."""
+    info = {"load1": None, "load5": None, "load15": None, "uptime": None, "reason": None,
+            "top_comm": None, "top_cpu": None}
+    try:
+        with open("/proc/loadavg") as fh:
+            p = fh.read().split()
+        info["load1"], info["load5"], info["load15"] = float(p[0]), float(p[1]), float(p[2])
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        with open("/proc/uptime") as fh:
+            info["uptime"] = float(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        out = run(["journalctl", "-k", "-b", "0", "--no-pager", "-p", "warning"], timeout=4)
+        if not out:
+            out = run(["sudo", "-n", "journalctl", "-k", "-b", "0", "--no-pager", "-p", "warning"], timeout=4)
+        sig = re.compile(r"soft ?lockup|hard ?lockup|watchdog: BUG|kernel BUG|\bOops\b|"
+                         r"Kernel panic|Hardware Error|\bmce:", re.I)
+        hit = None
+        for line in out.splitlines():
+            if sig.search(line):
+                hit = line.split("]", 1)[-1].strip()[:40] or line.strip()[:40]
+        info["reason"] = ("⚠ " + hit) if hit else ("clean" if out else None)
+    except Exception:
+        pass
+    try:
+        out = run(["ps", "-eo", "comm,%cpu", "--sort=-%cpu"], timeout=4)
+        rows = [ln.split() for ln in out.splitlines()[1:] if ln.split()]
+        if rows and len(rows[0]) >= 2:
+            info["top_comm"] = rows[0][0][:14]; info["top_cpu"] = float(rows[0][1])
+    except Exception:
+        pass
+    return info
+
+def _toint(s):
+    try:
+        return int(str(s).replace(",", "").strip())
+    except (ValueError, TypeError):
+        return None
+
+def read_nvme_smart():
+    """Per-drive wear/error health keyed by role label. nvme smart-log (json) → smartctl fallback."""
+    out = {}
+    try:
+        devmap = _nvme_dev_map()
+    except Exception:
+        return out
+    for label, info in devmap.items():
+        dev = info.get("dev")
+        if not dev:
+            continue
+        rec = None
+        raw = run(["sudo", "-n", "nvme", "smart-log", dev, "-o", "json"], timeout=6)
+        if raw.strip():
+            try:
+                j = json.loads(raw)
+                rec = {"wear": j.get("percent_used"), "spare": j.get("avail_spare"),
+                       "spare_thresh": j.get("spare_thresh"), "media_err": j.get("media_errors"),
+                       "unsafe": j.get("unsafe_shutdowns"), "crit": j.get("critical_warning")}
+            except (ValueError, AttributeError):
+                rec = None
+        if rec is None:
+            raw = run(["sudo", "-n", "smartctl", "-A", dev], timeout=6)
+            if raw.strip() and "command not found" not in raw.lower():
+                def grab(pat):
+                    mm = re.search(pat, raw, re.I)
+                    return _toint(mm.group(1)) if mm else None
+                rec = {"wear": grab(r"Percentage Used:\s*([\d]+)"),
+                       "spare": grab(r"Available Spare:\s*([\d]+)"),
+                       "spare_thresh": grab(r"Available Spare Threshold:\s*([\d]+)"),
+                       "media_err": grab(r"Media and Data Integrity Errors:\s*([\d,]+)"),
+                       "unsafe": grab(r"Unsafe Shutdowns:\s*([\d,]+)"),
+                       "crit": grab(r"Critical Warning:\s*0x?([0-9a-f]+)")}
+        if rec is not None and any(v is not None for v in rec.values()):
+            out[label] = rec
+    return out
+
+_DISK_IO_PREV = {}
+
+def read_disk_io():
+    """Per-nvme read/write MB/s from /proc/diskstats deltas, keyed by role label. First call seeds."""
+    now = time.monotonic()
+    cur = {}
+    try:
+        with open("/proc/diskstats") as fh:
+            for line in fh:
+                f = line.split()
+                if len(f) < 14:
+                    continue
+                name = f[2]
+                if not re.fullmatch(r"nvme\d+n\d+", name):
+                    continue
+                cur[name] = (int(f[5]), int(f[9]))
+    except (OSError, ValueError):
+        return {}
+    try:
+        devmap = _nvme_dev_map()
+    except Exception:
+        devmap = {}
+    dev_to_label = {info["dev"].rsplit("/", 1)[-1]: lbl
+                    for lbl, info in devmap.items() if info.get("dev")}
+    out = {}
+    for name, (sr, sw) in cur.items():
+        ctrl = re.match(r"(nvme\d+)", name).group(1)
+        label = dev_to_label.get(ctrl, name)
+        prev = _DISK_IO_PREV.get(name)
+        if prev and now - prev[2] > 0:
+            dt = now - prev[2]
+            out[label] = {"read": max(0.0, (sr - prev[0]) * 512 / dt / 1e6),
+                          "write": max(0.0, (sw - prev[1]) * 512 / dt / 1e6)}
+        else:
+            out[label] = {"read": 0.0, "write": 0.0}
+        _DISK_IO_PREV[name] = (sr, sw, now)
+    return out
+
+_SERVE_PORTS = (8000, 8080, 8001, 5000, 8888)
+
+def read_serving():
+    """Detect a host-side LLM serve: a listening serve port + (best-effort) its process."""
+    res = {"up": False, "port": None, "proc": None}
+    txt = run(["sudo", "-n", "ss", "-ltnpH"], timeout=5)
+    if not txt.strip():
+        txt = run(["ss", "-ltnH"], timeout=5)
+    best = None
+    for line in txt.splitlines():
+        m = re.search(r"\s(\S+):(\d+)\s+\S+:\*", line)
+        if not m:
+            continue
+        port = int(m.group(2))
+        if port not in _SERVE_PORTS:
+            continue
+        pm = re.search(r'users:\(\("([^"]+)"', line)
+        proc = pm.group(1) if pm else None
+        score = (0 if proc and re.search(r"vllm|python|uvicorn|gunicorn|sglang|tgi", proc, re.I)
+                   else 1, port)
+        if best is None or score < best[0]:
+            best = (score, (port, proc))
+    if best is not None:
+        res.update(up=True, port=best[1][0], proc=best[1][1])
+    return res
+
+def _read_dimms():
+    out = run(["sudo", "-n", "dmidecode", "-t", "memory"])
+    if not out:
+        return {}
+    mtype = speed = cfg = None
+    sizes, in_dev = [], False
+    for line in out.splitlines():
+        st = line.strip()
+        if st == "Memory Device":
+            in_dev = True; continue
+        if st == "":
+            in_dev = False; continue
+        if not in_dev:
+            continue
+        if st.startswith("Size:"):
+            p = st.split(":", 1)[1].split()
+            if p and p[0].replace(".", "", 1).isdigit():
+                num = float(p[0]); unit = (p[1] if len(p) > 1 else "MB").upper()
+                sizes.append(num * 1024 if unit[0] == "T" else num if unit[0] == "G" else num / 1024)
+        elif st.startswith("Type:") and mtype is None:
+            v = st.split(":", 1)[1].strip()
+            if v not in ("Unknown", "Other", "None", ""):
+                mtype = v
+        elif st.startswith("Configured Memory Speed:"):
+            v = st.split(":", 1)[1].strip()
+            if v[:1].isdigit():
+                cfg = v
+        elif st.startswith("Speed:") and speed is None:
+            v = st.split(":", 1)[1].strip()
+            if v[:1].isdigit():
+                speed = v
+    if not sizes:
+        return {}
+    return {"type": mtype, "speed": cfg or speed, "count": len(sizes), "dimm_gb": sizes[0]}
+
+_MEM_INFO = _read_dimms()
+
+def read_all():
+    bmc = read_bmc_all()
+    return {"cards": read_gaudi(), "detail": read_gaudi_detail(), "sensors": read_sensors(),
+            "fans": bmc["fans"], "freq": read_cpufreq(), "mem": read_mem(),
+            "cpu_util": read_cpu_util(), "host": read_host_info(), "bmc": bmc["env"],
+            "fabric": read_fabric(), "smart": read_nvme_smart(), "disk_io": read_disk_io(),
+            "serving": read_serving()}
+
+def read_mem():
+    info = {}
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                k, _, rest = line.partition(":")
+                if rest:
+                    info[k] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError):
+        return {}
+    total = info.get("MemTotal", 0)
+    avail = info.get("MemAvailable", info.get("MemFree", 0))
+    swt = info.get("SwapTotal", 0)
+    return {"total": total, "used": max(0, total - avail),
+            "swap_total": swt, "swap_used": max(0, swt - info.get("SwapFree", 0))}
+
+# ─────────────────────────────── rendering helpers ──────────────────────────────
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+def vlen(s):
+    return len(_ANSI_RE.sub("", s))
+def vpad(s, w):
+    return s + " " * max(0, w - vlen(s))
+
+def columnize(cells, cell_w, width, gut=3):
+    if not cells:
+        return []
+    ncols = max(1, (width - 2 + gut) // (cell_w + gut))
+    rows = []
+    for i in range(0, len(cells), ncols):
+        rows.append("  " + (" " * gut).join(vpad(c, cell_w) for c in cells[i:i + ncols]))
+    return rows
+
+def temp_color(t, warn, crit):
+    if t is None: return DIM()
+    if t >= crit: return CRIT()
+    if t >= warn: return WARN()
+    return GREEN()
+
+def gauge(value, vmax, width, color, vmin=0.0):
+    if value is None or vmax is None or vmax <= vmin:
+        return TRACK() + (EMPT * width) + RESET
+    frac = clamp((value - vmin) / (vmax - vmin), 0.0, 1.0)
+    eighths = int(round(frac * width * 8))
+    full, rem = eighths // 8, eighths % 8
+    cells = FILL * full
+    if rem:
+        cells += _BLOCKS[rem]
+        full += 1
+    return color + cells + TRACK() + (EMPT * (width - full)) + RESET
+
+def _sev(val, warn, crit):
+    if val is None:
+        return 0
+    return 2 if val >= crit else 1 if val >= warn else 0
+
+def _frame_health(cards, cpu, nvme, node_w, fans, fabric, bmc):
+    """Worst FAULT severity (thermal/power/throttle/dead-fan/fabric) → header pill. Capacity excluded."""
+    lvl = 0
+    for c in (cards or []):
+        lvl = max(lvl, _sev(c.get("temp"), GAUDI_TEMP_WARN, GAUDI_TEMP_CRIT))
+        dt = c.get("detail") or {}
+        if dt.get("any_throttle") or dt.get("ecc_db"):
+            lvl = 2
+        lvl = max(lvl, _sev(dt.get("hbm_max"), GAUDI_HBM_TEMP_WARN, GAUDI_HBM_TEMP_CRIT))
+    for c in (cpu or []):
+        lvl = max(lvl, _sev(c.get("temp"), c.get("warn") or CPU_TEMP_FALLBACK[0],
+                                           c.get("crit") or CPU_TEMP_FALLBACK[1]))
+    for d in (nvme or []):
+        lvl = max(lvl, _sev(d.get("temp"), d.get("warn") or NVME_TEMP_FALLBACK[0],
+                                           d.get("crit") or NVME_TEMP_FALLBACK[1]))
+    lvl = max(lvl, _sev(node_w, NODE_PWR_WARN, NODE_PWR_CRIT))
+    if fans and not all(f["ok"] for f in fans):
+        lvl = 2
+    if fabric and fabric.get("ok"):
+        # lane-9 toggles are baseline on this UBB → only a large ACTIVE growth (real spike) warns
+        if any(c.get("delta", 0) > FAB_ACTIVE_WARN for c in fabric["cards"]):
+            lvl = max(lvl, 1)
+    if bmc:
+        lvl = max(lvl, _sev(bmc.get("vrm_max"), VRM_TEMP_WARN, VRM_TEMP_CRIT))
+        lvl = max(lvl, _sev(bmc.get("dimm_max"), DIMM_TEMP_WARN, DIMM_TEMP_CRIT))
+        sd, ui = bmc.get("serdes") or {}, bmc.get("ubb_in") or {}
+        if sd:
+            lvl = max(lvl, _sev(max(sd.values()), FABRIC_SERDES_WARN, FABRIC_SERDES_CRIT))
+        if ui:
+            lvl = max(lvl, _sev(max(ui.values()), FABRIC_UBB_WARN, FABRIC_UBB_CRIT))
+        for v in (bmc.get("psu") or {}).get("bad") or []:
+            lvl = 2
+    return lvl
+
+def hrule(width, label=""):
+    if label:
+        lbl = f"{FRAME()}─{RESET} {GREEN()}{BOLD}{label}{RESET} "
+        pad = width - (len(label) + 3)
+        return lbl + FRAME() + ("─" * max(0, pad)) + RESET
+    return FRAME() + ("─" * width) + RESET
+
+def fmt(value, unit, w=5):
+    if value is None:
+        return f"{BOLD}{'--':>{w}}{unit}"
+    return f"{BOLD}{value:>{w}.0f}{unit}"
+
+def human(n):
+    if n is None:
+        return "--"
+    t = n / 1024**4
+    return f"{t:.1f}T" if t >= 1 else f"{n / 1024**3:.0f}G"
+
+def _hm(n):
+    if n is None:
+        return "--"
+    for u, dv in (("B", 1e9), ("M", 1e6), ("k", 1e3)):
+        if n >= dv:
+            return f"{n / dv:.1f}{u}"
+    return str(int(n))
+
+def _fmax(name):
+    n = name.upper()
+    cls = "PSU" if "PSU" in n else "CPU" if "CPU" in n else "FAN"
+    return max(_FAN_FLOOR[cls], int(_FAN_PEAK.get(name, 0) * 1.05))
+
+# ─────────────────────────────── frame assembly ─────────────────────────────────
+def build_frame(width, rows, data):
+    width = clamp(width, 76, 200)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cards = data.get("cards") or []
+    detail = data.get("detail") or {}
+    for c in cards:
+        c["detail"] = detail.get(c["idx"])          # merge per-card deep telemetry by index
+    oam_by_idx = {c["idx"]: c.get("oam") for c in cards}
+    sensors = data.get("sensors")
+    cpu, nvme, pch, node_w = sensors if sensors else ([], [], None, None)
+    fans = data.get("fans")
+    freq = data.get("freq") or {}
+    mem = data.get("mem") or {}
+    cu = data.get("cpu_util") or {}
+    host = data.get("host") or {}
+    bmc = data.get("bmc") or {}
+    fabric = data.get("fabric")
+    flap_by_idx = {c["idx"]: c for c in fabric["cards"]} if (fabric and fabric.get("ok")) else {}
+    smart = data.get("smart") or {}
+    disk_io = data.get("disk_io") or {}
+    serving = data.get("serving")
+    cg = max(10, (width - 28))
+
+    fan_groups = []
+    for gt, pref in (("CPU", "CPU"), ("CHASSIS", "FAN"), ("PSU", "PSU")):
+        members = [f for f in (fans or []) if f["name"].upper().startswith(pref)]
+        if members:
+            fan_groups.append((gt, members))
+
+    def fablabel(idx):
+        oam = oam_by_idx.get(idx)
+        return f"OAM{oam}" if oam is not None else f"HL{idx}"
+
+    def assemble(compact):
+        L = []
+        # ── header ──
+        title = "C O C K P I T   V 1 2"
+        sub = "GAUDI-2 · 8×HL-2080"
+        inner = width - 2
+        health = _frame_health(cards, cpu, nvme, node_w, fans, fabric, bmc)
+        hp_txt, hp_col = (("● OK", GREEN()), ("● WARN", WARN()), ("● CRIT", CRIT()))[health]
+        L.append(FRAME() + "╔" + "═" * inner + "╗" + RESET)
+        head = f"  {BOLD}{GREEN()}{title}{RESET}    {CYAN()}{sub}{RESET}"
+        tail = f"{BOLD}{hp_col}{hp_txt}{RESET}   {MID()}{now}{RESET}  "
+        gap = max(1, inner - (len(title) + 4 + len(sub) + len(hp_txt) + 3 + len(now) + 4))
+        L.append(FRAME() + "║" + RESET + head + " " * gap + tail + FRAME() + "║" + RESET)
+        L.append(FRAME() + "╚" + "═" * inner + "╝" + RESET)
+
+        # ── accelerators (one dense line/card: temp · power · util · hbm-temp · hbm-fill · badge) ──
+        L.append("")
+        L.append(hrule(width, "ACCELERATORS  ·  Gaudi 2"))
+        acc = []
+        for c in cards:
+            dt = c.get("detail") or {}
+            tc = temp_color(c["temp"], GAUDI_TEMP_WARN, GAUDI_TEMP_CRIT)
+            lbl = f"OAM{c['oam']}" if c["oam"] is not None else f"HL{c['idx']}"
+            mu, mt = c.get("mem_used"), c.get("mem_total")
+            mu_g = mu / 1024 if mu is not None else None
+            mt_g = mt / 1024 if mt is not None else None
+            if mu_g is not None and mt_g is not None:
+                mfrac = (mu / mt) if mt else 0.0
+                mcol = MEM() if mfrac < GAUDI_HBM_WARN else WARN() if mfrac < GAUDI_HBM_CRIT else CRIT()
+                mem_seg = f"{mcol}{BOLD}{mu_g:>2.0f}{RESET}{DIM()}/{mt_g:.0f}G{RESET}"
+            else:
+                mem_seg = f"{DIM()} --  {RESET}"
+            ht = dt.get("hbm_max")
+            htc = temp_color(ht, GAUDI_HBM_TEMP_WARN, GAUDI_HBM_TEMP_CRIT)
+            badge = ""
+            if dt.get("any_throttle"):
+                act = "/".join(n for k, n in (("hw", "HW"), ("thermal", "THERM"), ("power", "PWR"))
+                               if dt["throttle"].get(k) is True)
+                badge = f" {BOLD}{CRIT()}⚠{act}{RESET}"
+            elif dt.get("ecc_db"):
+                badge = f" {BOLD}{CRIT()}⚠ECC{RESET}"
+            elif dt.get("rows_pending"):
+                badge = f" {WARN()}row{RESET}"
+            uval = f"{c['util']:.0f}%" if c.get('util') is not None else "--%"
+            fc = flap_by_idx.get(c["idx"])
+            if fc and fc.get("bad"):
+                _, tg, _flc = fc["bad"][0]; r = fc.get("rate", 0.0)
+                rcol = CRIT() if r > 2000 else WARN() if r >= 1 else DIM()
+                rseg = f" {rcol}▲+{r:.0f}/s{RESET}" if r >= 1 else ""
+                flapseg = f"{WHITEG()}flaps {RESET}{WARN()}{BOLD}{_hm(tg)}{RESET}{rseg}"
+            elif fc and fc.get("toggles") is not None:
+                flapseg = f"{WHITEG()}flaps {RESET}{GREEN()}0{RESET}"
+            else:
+                flapseg = f"{WHITEG()}flaps …{RESET}"
+            acc.append(
+                f"{BOLD}{GREEN()}{lbl:<4}{RESET} {FRAME()}│{RESET} "
+                f"{gauge(c['temp'], GAUDI_TEMP_MAX, 12, tc)} {tc}{fmt(c['temp'],'°C',3)}{RESET} {FRAME()}│{RESET} "
+                f"{gauge(c['power'], GAUDI_PWR_MAX, 8, CYAN())} {CYAN()}{fmt(c['power'],'W',4)}{RESET}{MID()} {uval:>4}{RESET} {FRAME()}│{RESET} "
+                f"{gauge(mu, mt or 1, 8, mcol)} {mem_seg} {FRAME()}│{RESET} {flapseg}{badge}")
+        acc_w = max((vlen(a) for a in acc), default=20)
+        L.extend(columnize(acc, acc_w, width))
+        temps = [c["temp"] for c in cards if c["temp"] is not None]
+        powers = [c["power"] for c in cards if c["power"] is not None]
+        if temps and not compact:
+            hottest = max(temps); sc = temp_color(hottest, GAUDI_TEMP_WARN, GAUDI_TEMP_CRIT)
+            hbms = [d.get("hbm_max") for d in detail.values() if d.get("hbm_max") is not None]
+            thr = [fablabel(i) for i, d in detail.items() if d.get("any_throttle")]
+            ecc = sum((d.get("ecc_db") or 0) for d in detail.values())
+            line = (f"  {DIM()}hottest {RESET}{sc}{hottest:.0f}°{RESET}")
+            if hbms:
+                hh = max(hbms); hc = temp_color(hh, GAUDI_HBM_TEMP_WARN, GAUDI_HBM_TEMP_CRIT)
+                line += f" {DIM()}· hbm {RESET}{hc}{hh:.0f}°{RESET}"
+            line += f" {DIM()}· {RESET}{CYAN()}{sum(powers):.0f}W{RESET}"
+            mems = [c["mem_used"] for c in cards if c.get("mem_used") is not None]
+            mtots = [c["mem_total"] for c in cards if c.get("mem_total") is not None]
+            if mems and mtots:
+                line += (f" {DIM()}· {RESET}{MEM()}{sum(mems)/1024:.0f}{DIM()}/{sum(mtots)/1024:.0f}G{RESET}")
+            line += (f" {DIM()}· thr {RESET}" + (f"{CRIT()}{BOLD}{','.join(thr)}{RESET}" if thr else f"{GREEN()}ok{RESET}"))
+            line += (f" {DIM()}· ecc {RESET}" + (f"{CRIT()}{ecc}{RESET}" if ecc else f"{GREEN()}0{RESET}"))
+            L.append(line)
+
+        # ── fabric roll-up - per-card flaps live on the OAM rows above; this is just totals + temps ──
+        if fabric and fabric.get("ok"):
+            fcards = fabric["cards"]
+            withflap = [c for c in fcards if c.get("bad")]
+            if any(c.get("toggles") is not None for c in fcards):
+                tot = sum((c.get("toggles") or 0) + (c.get("local") or 0) for c in fcards)
+                grate = sum(c.get("rate", 0.0) for c in fcards)
+                gcol = CRIT() if grate > 2000 else WARN() if grate >= 1 else DIM()
+                seg = (f"  {WHITEG()}fabric  Σ {RESET}{MID()}{BOLD}{_hm(tot)}{RESET}{WHITEG()} flaps {RESET}"
+                       f"{gcol}{BOLD}+{grate:.0f}/s{RESET}  {WHITEG()}{len(withflap)} lanes (port 9, UBB baseline){RESET}")
+            else:
+                seg = f"  {WHITEG()}fabric  …measuring flaps (≤90s)…{RESET}"
+            sd, ui = bmc.get("serdes") or {}, bmc.get("ubb_in") or {}
+            if sd:
+                sh = max(sd.values()); seg += f"   {DIM()}SerDes {RESET}{temp_color(sh, FABRIC_SERDES_WARN, FABRIC_SERDES_CRIT)}{sh}°{RESET}"
+            if ui:
+                uh = max(ui.values()); seg += f"   {DIM()}UBB {RESET}{temp_color(uh, FABRIC_UBB_WARN, FABRIC_UBB_CRIT)}{uh}°{RESET}"
+            L.append(seg)
+            # ── PORT 9 watch - the macro-4 flapper we mask-fixed; want 8/8 UP + 0/s ──
+            p9c = [c for c in fcards if (c.get("p9_up") is not None) or (c.get("p9_tog") is not None)]
+            if p9c:
+                states = [c.get("p9_up") for c in p9c if c.get("p9_up") is not None]
+                p9rate = sum(c.get("p9_rate", 0.0) for c in p9c)
+                p9tog = sum((c.get("p9_tog") or 0) for c in p9c)
+                rcol = CRIT() if p9rate > 2000 else WARN() if p9rate >= 1 else GREEN()
+                rseg = f"{rcol}{BOLD}+{p9rate:.0f}/s{RESET}" if p9rate >= 1 else f"{GREEN()}0/s{RESET}"
+                if states:
+                    up, n = sum(1 for s in states if s), len(states)
+                    upcol = GREEN() if up == n else WARN() if up >= n - 1 else CRIT()
+                    upseg = f"{upcol}{BOLD}{up}/{n} up{RESET}"
+                else:
+                    upseg = f"{DIM()}link …{RESET}"
+                L.append(f"  {MID()}port 9  {RESET}{upseg}  {DIM()}{_hm(p9tog)} tog {RESET}{rseg}"
+                         f"  {DIM()}(macro-4 - want 8/8 up, 0/s){RESET}")
+
+        # ── processors: temp + clock + %busy ──
+        L.append("")
+        L.append(hrule(width, "PROCESSORS  ·  temp · clock · busy"))
+        for c in cpu:
+            cw = c.get("warn") or CPU_TEMP_FALLBACK[0]
+            cc = c.get("crit") or CPU_TEMP_FALLBACK[1]
+            tc = temp_color(c["temp"], cw, cc)
+            sock = int(re.sub(r"\D", "", c["name"]) or "-1")
+            fr = freq.get(sock)
+            busy = (cu.get("sockets") or {}).get(sock)
+            row = (f"  {BOLD}{GREEN()}{c['name']:<5}{RESET} {FRAME()}│{RESET} "
+                   f"{gauge(c['temp'], cc, 8, tc)} {tc}{fmt(c['temp'],'°C',3)}{RESET}")
+            if fr:
+                row += (f" {FRAME()}│{RESET} {gauge(fr['cur'], fr['max'], 8, CYAN())} "
+                        f"{BOLD}{CYAN()}{fr['cur']:>4.2f}{RESET}{DIM()}/{fr['max']:.1f}GHz{RESET}")
+            if busy is not None:
+                bc = GREEN() if busy < 75 else WARN() if busy < 90 else CRIT()
+                row += f" {FRAME()}│{RESET} {DIM()}busy{RESET} {gauge(busy, 100, 7, bc)} {bc}{fmt(busy,'%',3)}{RESET}"
+            L.append(row)
+        if pch is not None:
+            tc = temp_color(pch, PCH_TEMP_WARN, PCH_TEMP_CRIT)
+            L.append(f"  {BOLD}{GREEN()}PCH  {RESET} {FRAME()}│{RESET} "
+                     f"{gauge(pch, PCH_TEMP_MAX, 8, tc)} {tc}{fmt(pch,'°C',3)}{RESET}")
+
+        # ── host: load + uptime + reboot reason + serve ──
+        L.append("")
+        L.append(hrule(width, "HOST  ·  load · serve"))
+        ld = host.get("load1")
+        if ld is not None:
+            lf = ld / _HOST_NCPU
+            lc = GREEN() if lf < LOAD_WARN else WARN() if lf < LOAD_CRIT else CRIT()
+            l5, l15 = host.get("load5"), host.get("load15")
+            row = (f"  {BOLD}{GREEN()}LOAD {RESET} {FRAME()}│{RESET} "
+                   f"{gauge(ld, _HOST_NCPU, 12, lc)} {BOLD}{lc}{ld:>5.1f}{RESET} {DIM()}1m{RESET} "
+                   f"{BOLD}{lc}{lf*100:>3.0f}%{RESET}{DIM()} of {_HOST_NCPU}{RESET}")
+            if l5 is not None and l15 is not None:
+                row += f"   {DIM()}5m {RESET}{MID()}{l5:.0f}{RESET}  {DIM()}15m {RESET}{MID()}{l15:.0f}{RESET}"
+            if host.get("top_comm"):
+                row += f"   {DIM()}top {RESET}{MID()}{host['top_comm']}{RESET}{DIM()} {host.get('top_cpu',0):.0f}%{RESET}"
+            L.append(row)
+        if serving is not None:
+            if serving.get("up"):
+                pr = serving.get("proc") or "serve"
+                ln = (f"  {BOLD}{GREEN()}SERVE{RESET} {FRAME()}│{RESET} {BOLD}{GREEN()}● UP{RESET} "
+                      f"{DIM()}:{RESET}{BOLD}{CYAN()}{serving['port']}{RESET} {MID()}{pr}{RESET}")
+            else:
+                ln = (f"  {BOLD}{GREEN()}SERVE{RESET} {FRAME()}│{RESET} {DIM()}● no serve detected{RESET}")
+            up = host.get("uptime"); rsn = host.get("reason")
+            if up is not None:
+                d_, rem = divmod(int(up), 86400); h_, rem = divmod(rem, 3600); m_ = rem // 60
+                ln += f"   {DIM()}up {RESET}{MID()}{(str(d_)+'d ' if d_ else '')}{h_}h{m_:02d}m{RESET}"
+            if rsn:
+                ln += f"   {DIM()}reboot {RESET}{(DIM() if rsn in (None, 'clean') else CRIT())}{rsn}{RESET}"
+            L.append(ln)
+
+        # ── power: node draw + DCMI peak/avg + PSU ──
+        L.append("")
+        L.append(hrule(width, "POWER  ·  node · PSU"))
+        dcmi = bmc.get("dcmi") or {}
+        cur_w = node_w if node_w is not None else dcmi.get("cur")
+        if cur_w is not None:
+            pc = GREEN() if cur_w < NODE_PWR_WARN else WARN() if cur_w < NODE_PWR_CRIT else CRIT()
+            row = (f"  {BOLD}{GREEN()}NODE {RESET} {FRAME()}│{RESET} "
+                   f"{gauge(cur_w, NODE_PWR_MAX, min(cg, 30), pc)} {pc}{BOLD}{cur_w/1000:>5.2f} kW{RESET}")
+            if dcmi.get("max") is not None:
+                pk = temp_color(dcmi["max"], NODE_PWR_WARN, NODE_PWR_CRIT)
+                row += (f" {DIM()}peak {RESET}{pk}{dcmi['max']/1000:.1f}{RESET}"
+                        f" {DIM()}avg {RESET}{CYAN()}{dcmi.get('avg',0)/1000:.1f}{RESET}")
+            psu = bmc.get("psu") or {}
+            if psu.get("present"):
+                pbad = psu.get("bad") or []
+                pcol = GREEN() if not pbad else CRIT()
+                row += (f" {DIM()}PSU {RESET}{pcol}{BOLD}{psu['ok']}/{psu['present']}{RESET}"
+                        + (f"{CRIT()} !{','.join(pbad)}{RESET}" if pbad else ""))
+            L.append(row)
+        else:
+            L.append(f"  {DIM()}node power meter unavailable{RESET}")
+
+        # ── board thermals (inlet/VRM/DIMM) - one line ──
+        if any(bmc.get(k) is not None for k in ("inlet", "vrm_max", "dimm_max")):
+            seg = []
+            if bmc.get("inlet") is not None:
+                ic = temp_color(bmc["inlet"], INLET_TEMP_WARN, INLET_TEMP_CRIT)
+                seg.append(f"{DIM()}inlet {RESET}{ic}{bmc['inlet']}°{RESET}")
+            if bmc.get("vrm_max") is not None:
+                vc = temp_color(bmc["vrm_max"], VRM_TEMP_WARN, VRM_TEMP_CRIT)
+                seg.append(f"{DIM()}VRM {RESET}{vc}{bmc['vrm_max']}°{RESET}")
+            if bmc.get("dimm_max") is not None:
+                dc2 = temp_color(bmc["dimm_max"], DIMM_TEMP_WARN, DIMM_TEMP_CRIT)
+                seg.append(f"{DIM()}DIMM {RESET}{dc2}{bmc['dimm_max']}°{RESET}")
+            L.append(f"  {BOLD}{GREEN()}BOARD{RESET} {FRAME()}│{RESET} " + "   ".join(seg))
+
+        # ── memory ──
+        if mem.get("total"):
+            L.append("")
+            spec = "MEMORY"
+            if _MEM_INFO.get("speed"):
+                spec += f"  ·  {_MEM_INFO.get('type', '')} {_MEM_INFO['speed']}"
+                if _MEM_INFO.get("count"):
+                    spec += f"  ·  {_MEM_INFO['count']}×{_MEM_INFO['dimm_gb']:.0f}G"
+            L.append(hrule(width, spec))
+            frac = mem["used"] / mem["total"]
+            uc = GREEN() if frac < 0.75 else WARN() if frac < 0.9 else CRIT()
+            row = (f"  {BOLD}{GREEN()}RAM  {RESET} {FRAME()}│{RESET} "
+                   f"{gauge(mem['used'], mem['total'], 14, uc)} "
+                   f"{BOLD}{uc}{human(mem['used'])}{RESET}{DIM()}/{human(mem['total'])}{RESET} "
+                   f"{BOLD}{uc}{frac*100:>3.0f}%{RESET}")
+            if mem.get("swap_total"):
+                sf = mem["swap_used"] / mem["swap_total"]
+                sc = GREEN() if sf < 0.5 else WARN() if sf < 0.8 else CRIT()
+                row += (f"   {DIM()}swap {RESET}{BOLD}{sc}{human(mem['swap_used'])}{RESET}"
+                        f"{DIM()}/{human(mem['swap_total'])} {sc}{sf*100:.0f}%{RESET}")
+            L.append(row)
+
+        # ── storage: temp · capacity · wear · I/O ──
+        if nvme:
+            L.append("")
+            L.append(hrule(width, "STORAGE  ·  NVMe"))
+            for d in nvme:
+                dw = d.get("warn") or NVME_TEMP_FALLBACK[0]
+                dc = d.get("crit") or NVME_TEMP_FALLBACK[1]
+                tc = temp_color(d["temp"], dw, dc)
+                row = (f"  {BOLD}{GREEN()}{d['name']:<11}{RESET} {FRAME()}│{RESET} "
+                       f"{tc}{fmt(d['temp'],'°C',3)}{RESET}")
+                tot, used = d.get("total"), d.get("used")
+                if tot:
+                    frac = used / tot
+                    uc = GREEN() if frac < 0.7 else WARN() if frac < 0.9 else CRIT()
+                    row += (f" {FRAME()}│{RESET} {gauge(used, tot, 10, uc)} "
+                            f"{BOLD}{uc}{human(used)}{RESET}{DIM()}/{human(tot)}{RESET} "
+                            f"{BOLD}{uc}{frac*100:>3.0f}%{RESET}")
+                sm = smart.get(d["name"])
+                if sm is not None:
+                    w = sm.get("wear"); me = sm.get("media_err") or 0
+                    sp, spt = sm.get("spare"), (sm.get("spare_thresh") or 10)
+                    wc = (CRIT() if (w is not None and w >= NVME_WEAR_CRIT)
+                          else WARN() if (w is not None and w >= NVME_WEAR_WARN) else GREEN())
+                    flag = (f"{CRIT()}!{me}E{RESET}" if (me >= NVME_MEDIA_ERR_WARN
+                            or sm.get("crit") not in (0, None, "0")
+                            or (sp is not None and sp <= spt)) else "")
+                    row += f" {FRAME()}│{RESET} {DIM()}w{RESET}{BOLD}{wc}{(str(w) if w is not None else '--'):>2}%{RESET}{flag}"
+                io = disk_io.get(d["name"])
+                if io is not None and not compact:
+                    busy = io["read"] + io["write"]
+                    ioc = CYAN() if busy >= 1.0 else DIM()
+                    row += (f" {FRAME()}│{RESET} {ioc}{io['read']:>4.0f}{DIM()}↓{ioc}{io['write']:>3.0f}{DIM()}↑{RESET}")
+                L.append(row)
+
+        # ── cooling ──
+        L.append("")
+        L.append(hrule(width, "COOLING  ·  RPM"))
+        if fans is None:
+            L.append(f"  {DIM()}…reading fans…{RESET}")
+        elif not fan_groups:
+            L.append(f"  {WARN()}fans unavailable - needs `sudo ipmitool`{RESET}")
+        elif compact:
+            for t, m in fan_groups:
+                rpms = [f["rpm"] for f in m]
+                lo, hi = min(rpms), max(rpms)
+                col = GREEN() if all(f["ok"] for f in m) else CRIT()
+                rng = f"{lo}" if lo == hi else f"{lo}-{hi}"
+                L.append(f"  {BOLD}{CYAN()}{t:<7}{RESET}{DIM()}×{len(m):<2}{RESET} {FRAME()}│{RESET} "
+                         f"{gauge(sum(rpms)/len(rpms), _fmax(m[0]['name']), min(cg,30), col)} "
+                         f"{BOLD}{col}{rng} RPM{RESET}")
+        else:
+            def cell(f):
+                col = CRIT() if not f["ok"] else (CYAN() if f["rpm"] >= _fmax(f["name"]) * 0.8 else GREEN())
+                return (f"{BOLD}{MID()}{f['name']:<5}{RESET} "
+                        f"{gauge(f['rpm'], _fmax(f['name']), 7, col)} {BOLD}{col}{f['rpm']:>5}{RESET}")
+            col_w, gut = 5 + 1 + 7 + 1 + 5, 4
+            ncols = max(1, min(len(fan_groups), (width - 2 + gut) // (col_w + gut)))
+            for start in range(0, len(fan_groups), ncols):
+                chunk = fan_groups[start:start + ncols]
+                L.append("  " + (" " * gut).join(
+                    vpad(f"{BOLD}{CYAN()}{t}{RESET} {DIM()}×{len(m)}{RESET}", col_w) for t, m in chunk))
+                for r in range(max(len(m) for _, m in chunk)):
+                    L.append("  " + (" " * gut).join(
+                        vpad(cell(m[r]) if r < len(m) else "", col_w) for _, m in chunk))
+
+        # ── footer ──
+        L.append("")
+        L.append(f"{DIM()}  live · 1s · q/Ctrl-C quit · CockPit V12{RESET}")
+        return L
+
+    def drop_blanks(lines, n):
+        out = []
+        for ln in lines:
+            if ln == "" and n > 0:
+                n -= 1
+                continue
+            out.append(ln)
+        return out
+
+    # densest layout that fits: full → drop blanks → compact → drop blanks → hard clamp (one page)
+    L = assemble(False)
+    if rows is not None and len(L) > rows:
+        trimmed = drop_blanks(L, len(L) - rows)
+        if len(trimmed) <= rows:
+            L = trimmed
+        else:
+            L = assemble(True)
+            if len(L) > rows:
+                L = drop_blanks(L, len(L) - rows)
+            if len(L) > rows:
+                L = L[:rows]            # guarantee: never overflow the page (cuts least-important tail)
+    return "\n".join(L)
+
+# ─────────────────────────────── main loop ─────────────────────────────────────
+def main():
+    global USE_COLOR, RESET, BOLD
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("--interval", type=float, default=1.0)
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--no-color", action="store_true")
+    args = ap.parse_args()
+
+    USE_COLOR = (not args.no_color) and supports_color()
+    RESET = "\033[0m" if USE_COLOR else ""
+    BOLD = "\033[1m" if USE_COLOR else ""
+
+    def termsize():
+        cols, rows = shutil.get_terminal_size((100, 40))
+        return max(76, cols - 1), rows
+
+    if args.once:
+        w, h = termsize()
+        print(build_frame(w, h, read_all()))
+        return
+
+    # background pollers cache slow reads; the screen redraws every second from the cache.
+    state = {"cards": None, "sensors": None, "fans": None, "detail": None,
+             "fabric": None, "bmc": None, "smart": None, "host": None, "serving": None}
+    core_keys = ("cards", "sensors")             # splash waits on the fast sources, not the BMC
+    state_lock = threading.Lock()
+    stop_evt = threading.Event()
+
+    def poller(key, fn, gap):
+        while not stop_evt.is_set():
+            try:
+                v = fn()
+                with state_lock:
+                    state[key] = v
+            except Exception:
+                pass
+            stop_evt.wait(gap)
+
+    for key, fn, gap in (("cards", read_gaudi, 0.3), ("sensors", read_sensors, 0.3),
+                         ("detail", read_gaudi_detail, 2.0), ("fabric", read_fabric, 6.0),
+                         ("smart", read_nvme_smart, 15.0), ("host", read_host_info, 20.0),
+                         ("serving", read_serving, 3.0)):
+        threading.Thread(target=poller, args=(key, fn, gap), daemon=True).start()
+
+    # All BMC access (fans + board env) on ONE thread so concurrent ipmitool sessions never
+    # collide/starve. Fans go first - it's a splash core-key, so it lands fast (~2 s), then the
+    # slower board env (dcmi + temps + PSU) follows. The UI reads the cache, so a ~6 s BMC cycle
+    # never slows the 1 s redraw.
+    def bmc_poller():
+        while not stop_evt.is_set():
+            try:
+                r = read_bmc_all()
+                with state_lock:
+                    state["fans"] = r["fans"]
+                    state["bmc"] = r["env"]
+            except Exception:
+                pass
+            stop_evt.wait(1.5)
+    threading.Thread(target=bmc_poller, daemon=True).start()
+
+    def stats_poller():        # cumulative HW fault counters → _FABRIC_STATS (folded into read_fabric)
+        while not stop_evt.is_set():
+            try:
+                read_fabric_stats()
+            except Exception:
+                pass
+            stop_evt.wait(90.0)
+    threading.Thread(target=stats_poller, daemon=True).start()
+
+    fd = sys.stdin.fileno()
+    is_tty = sys.stdin.isatty()
+    old_attr = termios.tcgetattr(fd) if is_tty else None
+    if is_tty:
+        tty.setcbreak(fd)
+
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    os.set_blocking(w_fd, False)
+    old_wakeup = -1
+    if is_tty:
+        old_wakeup = signal.set_wakeup_fd(w_fd)
+        signal.signal(signal.SIGWINCH, lambda *a: None)
+
+    sys.stdout.write("\033]0;CockPit V12\a\033[?1049h\033[?25l\033[?7l")
+    sys.stdout.flush()
+
+    def cleanup(*_):
+        stop_evt.set()
+        if is_tty:
+            signal.set_wakeup_fd(old_wakeup)
+        sys.stdout.write("\033[?7h\033[?25h\033[?1049l")
+        sys.stdout.flush()
+        if old_attr is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attr)
+
+    signal.signal(signal.SIGTERM, lambda *a: (cleanup(), sys.exit(0)))
+
+    sys.stdout.write("\033[2J\033[H  CockPit V12 - initializing sensors…")
+    sys.stdout.flush()
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 6.0:
+        with state_lock:
+            if all(state[k] is not None for k in core_keys):
+                break
+        time.sleep(0.1)
+
+    try:
+        while True:
+            w, h = termsize()
+            with state_lock:
+                data = dict(state)
+            data["freq"] = read_cpufreq()              # fast, per-tick
+            data["mem"] = read_mem()
+            data["cpu_util"] = read_cpu_util()          # delta vs previous tick
+            data["disk_io"] = read_disk_io()
+            lines = build_frame(w, h, data).split("\n")
+            out = "\033[H" + "\033[K\r\n".join(lines) + "\033[K\033[J"
+            sys.stdout.write(out)
+            sys.stdout.flush()
+
+            if not is_tty:
+                time.sleep(args.interval)
+                continue
+            deadline = time.monotonic() + args.interval
+            while True:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                try:
+                    rlist, _, _ = select.select([sys.stdin, r_fd], [], [], timeout)
+                except InterruptedError:
+                    break
+                if r_fd in rlist:
+                    try:
+                        os.read(r_fd, 256)
+                    except OSError:
+                        pass
+                    break
+                if sys.stdin in rlist:
+                    if sys.stdin.read(1) in ("q", "Q", "\x03"):
+                        raise KeyboardInterrupt
+                if not rlist:
+                    break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cleanup()
+
+if __name__ == "__main__":
+    main()

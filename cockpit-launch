@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# CockPit V12 GUI launcher: opens the dashboard in a terminal window.
+# Used by the desktop entry; falls back across terminals if Ptyxis is absent.
+set -euo pipefail
+
+SCRIPT="$(dirname "$(readlink -f "$0")")/cockpit-v12"
+TITLE="CockPit V12"
+
+if command -v ptyxis >/dev/null 2>&1; then
+  exec ptyxis -s -T "$TITLE" -- "$SCRIPT"
+elif command -v gnome-terminal >/dev/null 2>&1; then
+  exec gnome-terminal --title="$TITLE" -- "$SCRIPT"
+elif command -v konsole >/dev/null 2>&1; then
+  exec konsole --separate -p tabtitle="$TITLE" -e "$SCRIPT"
+elif command -v xterm >/dev/null 2>&1; then
+  exec xterm -title "$TITLE" -e "$SCRIPT"
+else
+  exec x-terminal-emulator -e "$SCRIPT"
+fi
